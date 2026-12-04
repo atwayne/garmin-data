@@ -39,10 +39,11 @@ def sync_range(
 
     When start/end are None, activities are paginated without a date filter
     (`sync all`). Daily metrics then use the earliest discovered activity date.
-    `sync all` skips activities/daily rows that are already imported.
+    `sync all` / bare `sync` (continue) skip activities/daily rows that are
+    already imported. Explicit date syncs refresh/overwrite.
     """
-    # Only full-history syncs skip already-imported rows; date syncs refresh.
-    skip_existing = mode == "all"
+    # Full-history and continue syncs skip already-imported rows; date syncs refresh.
+    skip_existing = mode in ("all", "continue")
 
     with db.connect(settings.db_path) as conn:
         db.init_db(conn)
@@ -130,7 +131,7 @@ def _sync_activities(
             continue
         activity_id = int(raw_id)
 
-        # `sync all` should not re-download rows already stored (incl. detail when required).
+        # `sync all` / continue should not re-download rows already stored.
         if skip_existing and db.activity_is_imported(
             conn,
             activity_id,

@@ -1,12 +1,13 @@
-"""CLI entry point: `sync today` / `sync all` / `sync YYYYMMDD [YYYYMMDD]`."""
+"""CLI entry point: `sync` / `sync today` / `sync all` / `sync YYYYMMDD [YYYYMMDD]`."""
 
 from __future__ import annotations
 
 import argparse
 import logging
 import sys
-from datetime import date
+from datetime import date, timedelta
 
+from garmin_data import db
 from garmin_data.config import load_settings
 from garmin_data.dates import parse_cli_date
 from garmin_data.sync import sync_range
@@ -18,13 +19,17 @@ def build_parser() -> argparse.ArgumentParser:
         prog="sync",
         description=(
             "Download Garmin Connect Personal API data into a local SQLite database. "
-            "Examples: sync today | sync all | sync 20250607 | sync 20250607 20250608"
+            "Examples: sync | sync today | sync all | sync 20250607 | "
+            "sync 20250607 20250608"
         ),
     )
     parser.add_argument(
         "target",
-        nargs="+",
-        help="today | all | YYYYMMDD [YYYYMMDD]",
+        nargs="*",
+        help=(
+            "Optional: today | all | YYYYMMDD [YYYYMMDD]. "
+            "With no target, continue from the day after last_synced_end_date through today."
+        ),
     )
     parser.add_argument(
         "--no-details",
@@ -41,9 +46,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def resolve_window(tokens: list[str]) -> tuple[str, date | None, date | None]:
-    """Map CLI tokens to (mode, start, end)."""
+    """Map CLI tokens to (mode, start, end).
+
+    An empty token list means continue-mode; start/end are resolved later from
+    sync_meta.last_synced_end_date.
+    """
     if not tokens:
-        raise ValueError("Missing sync target")
+        return "continue", None, None
 
     head = tokens[0].lower()
     if head == "today":
@@ -69,8 +78,33 @@ def resolve_window(tokens: list[str]) -> tuple[str, date | None, date | None]:
         return "range", start, end
 
     raise ValueError(
-        "Expected: sync today | sync all | sync YYYYMMDD | sync YYYYMMDD YYYYMMDD"
+        "Expected: sync | sync today | sync all | sync YYYYMMDD | "
+        "sync YYYYMMDD YYYYMMDD"
     )
+
+
+def resolve_continue_window(
+    last_synced_end: date | None,
+    *,
+    today: date | None = None,
+) -> tuple[date, date] | None:
+    """Build the exclusive-start continue window after a prior sync.
+
+    Returns (day_after_last_synced, today), or None when already synced through
+    today. Raises ValueError when no prior sync end date exists.
+    """
+    if last_synced_end is None:
+        raise ValueError(
+            "No previous sync found (missing last_synced_end_date). "
+            "Run 'sync all' or 'sync YYYYMMDD YYYYMMDD' first."
+        )
+
+    end = today or date.today()
+    # Prior end date is already in sync, so resume from the next calendar day.
+    start = last_synced_end + timedelta(days=1)
+    if start > end:
+        return None
+    return start, end
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -90,6 +124,22 @@ def main(argv: list[str] | None = None) -> int:
 
     settings = load_settings()
     print(f"Database: {settings.db_path}")
+
+    # Bare `sync` continues from the day after the last successful synced end.
+    if mode == "continue":
+        with db.connect(settings.db_path) as conn:
+            db.init_db(conn)
+            raw_end = db.get_meta(conn, "last_synced_end_date")
+        last_end = date.fromisoformat(raw_end) if raw_end else None
+        try:
+            window = resolve_continue_window(last_end)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if window is None:
+            print(f"Already synced through {last_end.isoformat()}; nothing to do.")
+            return 0
+        start, end = window
+
     if start and end:
         print(f"Syncing {mode}: {start.isoformat()} .. {end.isoformat()}")
     else:

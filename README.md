@@ -16,6 +16,7 @@ uv sync
 ## Sync commands
 
 ```bash
+uv run sync
 uv run sync today
 uv run sync all
 uv run sync 20250607
@@ -24,7 +25,9 @@ uv run sync 20250607 20250608
 
 Dates also accept `YYYY-MM-DD`. Use `--no-details` to skip per-activity split fetches, or `-v` for debug logs.
 
-`sync all` skips activities and daily metric days that are already in SQLite (activities without detail are still fetched when details are enabled). Date-targeted syncs refresh/overwrite.
+Bare `sync` continues from the day after `last_synced_end_date` through today (inclusive). If a previous run synced through last Friday, the next bare sync covers Saturday..today. Requires a prior sync that recorded that end date.
+
+`sync all` (and bare `sync`) skip activities and daily metric days that are already in SQLite (activities without detail are still fetched when details are enabled). Date-targeted syncs refresh/overwrite.
 
 Data is written to `data/garmin.db` by default (`GARMIN_DB_PATH` to override).
 

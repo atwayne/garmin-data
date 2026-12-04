@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from garmin_data.cli import resolve_window
+from garmin_data.cli import resolve_continue_window, resolve_window
 from garmin_data.dates import chunk_ranges, fetch_windows, missing_ranges, parse_cli_date
 
 
@@ -24,6 +24,33 @@ def test_resolve_window_today() -> None:
     mode, start, end = resolve_window(["today"])
     assert mode == "today"
     assert start == end == date.today()
+
+
+def test_resolve_window_bare_continue() -> None:
+    # No CLI target means continue from last_synced_end_date later.
+    mode, start, end = resolve_window([])
+    assert mode == "continue"
+    assert start is None and end is None
+
+
+def test_resolve_continue_window_excludes_last_synced_day() -> None:
+    # Prior sync through Friday -> resume Saturday..today.
+    window = resolve_continue_window(
+        date(2025, 11, 28),
+        today=date(2025, 12, 4),
+    )
+    assert window == (date(2025, 11, 29), date(2025, 12, 4))
+
+
+def test_resolve_continue_window_already_caught_up() -> None:
+    assert (
+        resolve_continue_window(date(2025, 12, 4), today=date(2025, 12, 4)) is None
+    )
+
+
+def test_resolve_continue_window_requires_prior_sync() -> None:
+    with pytest.raises(ValueError, match="last_synced_end_date"):
+        resolve_continue_window(None, today=date(2025, 12, 4))
 
 
 def test_chunk_ranges() -> None:

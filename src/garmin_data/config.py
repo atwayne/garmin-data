@@ -40,11 +40,13 @@ def load_settings() -> Settings:
             "Missing Garmin API key. Set GARMIN_PAT (or GARMIN_PERSONAL_API_KEY) in .env"
         )
 
+    # Resolve relative paths against the repo root; expand ~ for home-relative paths.
     db_path = Path(
         os.getenv("GARMIN_DB_PATH", str(PROJECT_ROOT / "data" / "garmin.db"))
     ).expanduser()
     if not db_path.is_absolute():
-        db_path = (PROJECT_ROOT / db_path).resolve()
+        db_path = PROJECT_ROOT / db_path
+    db_path = db_path.resolve()
 
     timeout_raw = os.getenv("GARMIN_HTTP_TIMEOUT", "30").strip()
     try:

@@ -45,6 +45,9 @@ def sync_range(
     # Full-history and continue syncs skip already-imported rows; date syncs refresh.
     skip_existing = mode in ("all", "continue")
 
+    # Always surface which SQLite file this run will read/update.
+    LOGGER.info("Using SQLite database at %s", settings.db_path)
+
     with db.connect(settings.db_path) as conn:
         db.init_db(conn)
         run_id = db.start_sync_run(

@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS activities (
     summary_json TEXT NOT NULL,
     detail_json TEXT,
     fit_path TEXT,
+    fit_thumbnail_path TEXT,
     fit_analyzed_at TEXT,
     synced_at TEXT NOT NULL
 );
@@ -279,9 +280,11 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         str(row["name"])
         for row in conn.execute("PRAGMA table_info(activities)").fetchall()
     }
-    # Older DBs created before FIT support need these nullable columns.
+    # Older DBs created before FIT / thumbnail support need these nullable columns.
     if "fit_path" not in activity_cols:
         conn.execute("ALTER TABLE activities ADD COLUMN fit_path TEXT")
+    if "fit_thumbnail_path" not in activity_cols:
+        conn.execute("ALTER TABLE activities ADD COLUMN fit_thumbnail_path TEXT")
     if "fit_analyzed_at" not in activity_cols:
         conn.execute("ALTER TABLE activities ADD COLUMN fit_analyzed_at TEXT")
 
@@ -397,16 +400,30 @@ def activity_needs_fit_analysis(conn: sqlite3.Connection, activity_id: int) -> b
     return row is None or row["fit_analyzed_at"] is None
 
 
+def activity_needs_fit_thumbnail(conn: sqlite3.Connection, activity_id: int) -> bool:
+    """Return True when a course-shape SVG path has not been stored yet."""
+    row = conn.execute(
+        "SELECT fit_thumbnail_path FROM activities WHERE activity_id = ?",
+        (activity_id,),
+    ).fetchone()
+    return row is None or row["fit_thumbnail_path"] is None
+
+
 def list_activities_needing_fit(
     conn: sqlite3.Connection,
     *,
     limit: int | None = None,
 ) -> list[int]:
-    """Return activity IDs that still need FIT download/analysis (newest first)."""
+    """Return activity IDs that still need FIT download/analysis/thumbnail.
+
+    Newest first. Includes rows missing lap analysis or a stored thumbnail path
+    so `sync fits` can backfill course SVGs on older DBs.
+    """
     sql = """
         SELECT activity_id
         FROM activities
         WHERE fit_analyzed_at IS NULL
+           OR fit_thumbnail_path IS NULL
         ORDER BY start_time_local DESC, activity_id DESC
     """
     params: tuple[Any, ...] = ()
@@ -437,6 +454,22 @@ def set_activity_fit_path(conn: sqlite3.Connection, activity_id: int, fit_path: 
         WHERE activity_id = ?
         """,
         (fit_path, _utcnow(), activity_id),
+    )
+
+
+def set_activity_fit_thumbnail_path(
+    conn: sqlite3.Connection,
+    activity_id: int,
+    thumbnail_path: str,
+) -> None:
+    """Persist the on-disk course-shape SVG path for an activity."""
+    conn.execute(
+        """
+        UPDATE activities
+        SET fit_thumbnail_path = ?, synced_at = ?
+        WHERE activity_id = ?
+        """,
+        (thumbnail_path, _utcnow(), activity_id),
     )
 
 

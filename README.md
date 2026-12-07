@@ -27,7 +27,7 @@ uv run sync 20250607 20250608
 
 Dates also accept `YYYY-MM-DD`. Use `--no-details` to skip per-activity detail / workout / FIT fetches, or `-v` for debug logs.
 
-`sync fits` backfills FIT downloads, lap analysis, and workout plans for activities already in SQLite that are missing `fit_analyzed_at` (no full activity-list re-pull). Safe to re-run; completed activities are skipped. Use `--limit N` to process newest-first in batches.
+`sync fits` backfills FIT downloads, course-shape thumbnails, lap analysis, and workout plans for activities already in SQLite that are missing `fit_analyzed_at` or `fit_thumbnail_path` (no full activity-list re-pull). Safe to re-run; completed activities are skipped. Use `--limit N` to process newest-first in batches.
 
 Bare `sync` continues from the day after `last_synced_end_date` through today (inclusive). If a previous run synced through last Friday, the next bare sync covers Saturday..today. Requires a prior sync that recorded that end date.
 
@@ -35,7 +35,7 @@ Bare `sync` continues from the day after `last_synced_end_date` through today (i
 
 Data is written to `data/garmin.db` by default. Set `GARMIN_DB_PATH` in `.env` to use another SQLite file (supports `~` and absolute paths).
 
-Downloaded FIT files go to `<db_dir>/fits/{activity_id}.fit` by default. Override with `GARMIN_FITS_DIR`. Schema notes for consumers (e.g. `garmin-report`) live in [`wiki/database-schema.md`](wiki/database-schema.md).
+Downloaded FIT files go to `<db_dir>/fits/{activity_id}.fit` by default (`GARMIN_FITS_DIR`). After each FIT is on disk, a map-free course-shape SVG is written to the sibling folder `<db_dir>/fit_thumbnails/{activity_id}.svg` (`GARMIN_FIT_THUMBNAILS_DIR`) and stored on the activity as `fit_thumbnail_path`. Schema notes for consumers (e.g. `garmin-report`) live in [`wiki/database-schema.md`](wiki/database-schema.md).
 
 ## Proxy on timeout / rate limits
 
@@ -53,7 +53,7 @@ HTTP `429` responses wait **3 seconds** and retry (up to 20 times) before failin
 
 | Table | Purpose |
 | --- | --- |
-| `activities` | Run/ride summaries with pace, HR, cadence, TE, VO2, power; `fit_path` / `fit_analyzed_at` |
+| `activities` | Run/ride summaries with pace, HR, cadence, TE, VO2, power; `fit_path` / `fit_thumbnail_path` / `fit_analyzed_at` |
 | `activity_fit_laps` | Executed laps parsed from FIT (use for pace charts) |
 | `activity_workouts` / `activity_workout_steps` | Structured workout plan for plan-vs-execution |
 | `activity_splits` | Deprecated: old `splitSummaries` aggregates |

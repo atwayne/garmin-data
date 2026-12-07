@@ -21,6 +21,7 @@ class Settings:
     api_key: str
     db_path: Path
     fits_dir: Path
+    fit_thumbnails_dir: Path
     http_timeout: float
     proxy_url: str
 
@@ -59,6 +60,16 @@ def load_settings() -> Settings:
     else:
         fits_dir = (db_path.parent / "fits").resolve()
 
+    # Course thumbnails live next to the FIT folder by default.
+    thumbs_raw = os.getenv("GARMIN_FIT_THUMBNAILS_DIR", "").strip()
+    if thumbs_raw:
+        fit_thumbnails_dir = Path(thumbs_raw).expanduser()
+        if not fit_thumbnails_dir.is_absolute():
+            fit_thumbnails_dir = PROJECT_ROOT / fit_thumbnails_dir
+        fit_thumbnails_dir = fit_thumbnails_dir.resolve()
+    else:
+        fit_thumbnails_dir = (fits_dir.parent / "fit_thumbnails").resolve()
+
     timeout_raw = os.getenv("GARMIN_HTTP_TIMEOUT", "30").strip()
     try:
         http_timeout = float(timeout_raw)
@@ -73,6 +84,7 @@ def load_settings() -> Settings:
         api_key=api_key,
         db_path=db_path,
         fits_dir=fits_dir,
+        fit_thumbnails_dir=fit_thumbnails_dir,
         http_timeout=http_timeout,
         proxy_url=proxy_url,
     )

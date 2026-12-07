@@ -144,7 +144,11 @@ def main(argv: list[str] | None = None) -> int:
     # Local-DB FIT/workout backfill for activities imported before FIT support.
     if mode == "fits":
         print(f"FIT directory: {settings.fits_dir}")
-        print("Backfilling FIT + workout plans for activities missing fit_analyzed_at")
+        print(f"FIT thumbnail directory: {settings.fit_thumbnails_dir}")
+        print(
+            "Backfilling FIT + thumbnails + workout plans for activities "
+            "missing fit_analyzed_at or fit_thumbnail_path"
+        )
         stats = sync_fit_backfill(settings, limit=args.limit)
         print(
             "Done. "

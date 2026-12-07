@@ -2,7 +2,58 @@
 
 This wiki tracks SQLite schema changes in `garmin-data` so `../garmin-report` can consume new fields safely.
 
-Default DB path comes from `GARMIN_DB_PATH`. FIT files default to `<db_dir>/fits/` (`GARMIN_FITS_DIR` override).
+Default DB path comes from `GARMIN_DB_PATH`. FIT files default to `<db_dir>/fits/` (`GARMIN_FITS_DIR` override). Course-shape thumbnails default to `<fits_parent>/fit_thumbnails/` (`GARMIN_FIT_THUMBNAILS_DIR` override) — i.e. a sibling folder of `fits/`.
+
+## 2026-12-07 — FIT course-shape thumbnails
+
+### Why
+
+Activity list UIs need a compact course silhouette without map tiles. After a FIT is on disk, GPS `record` points are projected into a square SVG (shape only). The SVG uses a transparent background and `prefers-color-scheme` stroke colors so the same file works in light and dark themes when shown as `<img>`.
+
+### `activities` — new column
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `fit_thumbnail_path` | TEXT | Absolute path to `fit_thumbnails/{activity_id}.svg`; `NULL` = not generated yet |
+
+### On-disk layout
+
+| Artifact | Default path |
+| --- | --- |
+| FIT | `<db_dir>/fits/{activity_id}.fit` |
+| Thumbnail SVG | `<db_dir>/fit_thumbnails/{activity_id}.svg` |
+
+Indoor / no-GPS activities still get a small placeholder SVG so the path can be set and backfill can complete.
+
+### Sync behavior
+
+1. Download FIT (if missing) → store `fit_path`
+2. Generate course SVG when `fit_thumbnail_path` is null → store `fit_thumbnail_path`
+3. Parse laps when `fit_analyzed_at` is null → `activity_fit_laps`
+
+`sync fits` pending rows are activities where `fit_analyzed_at IS NULL OR fit_thumbnail_path IS NULL`.
+
+### Suggested garmin-report query
+
+```sql
+SELECT fit_path, fit_thumbnail_path, fit_analyzed_at
+FROM activities
+WHERE activity_id = ?;
+```
+
+UI tip: use `fit_thumbnail_path` as an `<img src>` (or inline the SVG). For forced app themes that ignore OS `prefers-color-scheme`, prefer inlining and overriding `.course { stroke: … }`.
+
+### Migrating an existing DB
+
+```bash
+uv run sync fits
+# or in batches:
+uv run sync fits --limit 50
+```
+
+Re-run until `still_pending=0`. Already-analyzed activities missing only the SVG are included.
+
+---
 
 ## 2026-12-07 — FIT laps + workout plan
 
@@ -108,8 +159,8 @@ FROM activity_workout_steps
 WHERE activity_id = ?
 ORDER BY workout_index, step_index;
 
--- FIT file location
-SELECT fit_path, fit_analyzed_at FROM activities WHERE activity_id = ?;
+-- FIT file + course thumbnail location
+SELECT fit_path, fit_thumbnail_path, fit_analyzed_at FROM activities WHERE activity_id = ?;
 ```
 
 ### Sync behavior
@@ -119,11 +170,12 @@ When details are enabled (`sync` without `--no-details`):
 1. Upsert activity summary + `detail_json`
 2. Replace `activity_workouts` / `activity_workout_steps`
 3. Download FIT to `fits/{activity_id}.fit` if missing; store `fit_path`
-4. Parse FIT into `activity_fit_laps` only when `fit_analyzed_at` is null
+4. Generate course-shape SVG under `fit_thumbnails/` when `fit_thumbnail_path` is null
+5. Parse FIT into `activity_fit_laps` only when `fit_analyzed_at` is null
 
 ### Migrating an existing DB (summaries already imported)
 
-If activities were synced before FIT support:
+If activities were synced before FIT / thumbnail support:
 
 ```bash
 uv run sync fits
@@ -131,4 +183,4 @@ uv run sync fits
 uv run sync fits --limit 50
 ```
 
-This walks local `activities` where `fit_analyzed_at IS NULL`, downloads each FIT, parses laps, and stores workout plans. It does **not** re-page the Garmin activity list or re-sync daily metrics. Re-run until `still_pending=0`.
+This walks local `activities` where `fit_analyzed_at IS NULL` **or** `fit_thumbnail_path IS NULL`, downloads each FIT as needed, writes course SVGs, parses laps, and stores workout plans. It does **not** re-page the Garmin activity list or re-sync daily metrics. Re-run until `still_pending=0`.

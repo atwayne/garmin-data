@@ -15,7 +15,7 @@ from garmin_data import db
 from garmin_data.client import fetch_daily_summaries, iter_activities, open_garmin_client
 from garmin_data.config import Settings
 from garmin_data.dates import fetch_windows, iso
-from garmin_data.fit import parse_fit_laps, save_activity_fit
+from garmin_data.fit import parse_fit_laps, save_activity_fit, write_course_thumbnail_svg
 
 LOGGER = logging.getLogger(__name__)
 
@@ -126,13 +126,15 @@ def sync_fit_backfill(
     *,
     limit: int | None = None,
 ) -> dict[str, int]:
-    """Backfill FIT files, lap analysis, and workout plans for existing activities.
+    """Backfill FIT files, lap analysis, thumbnails, and workout plans.
 
     Reads activity IDs from the local DB (no activity-list pagination). Use this
-    after upgrading a DB that already has summaries/details but no FIT data.
+    after upgrading a DB that already has summaries/details but no FIT data, or
+    to generate course-shape SVGs when `fit_thumbnail_path` is still null.
     """
     LOGGER.info("Using SQLite database at %s", settings.db_path)
     LOGGER.info("FIT directory: %s", settings.fits_dir)
+    LOGGER.info("FIT thumbnail directory: %s", settings.fit_thumbnails_dir)
 
     with db.connect(settings.db_path) as conn:
         db.init_db(conn)
@@ -348,7 +350,7 @@ def _sync_activity_fit(
     settings: Settings,
     activity_id: int,
 ) -> None:
-    """Ensure the FIT file is on disk and laps are parsed into SQLite."""
+    """Ensure FIT is on disk, course thumbnail exists, and laps are parsed."""
     fit_path = settings.fits_dir / f"{activity_id}.fit"
     stored = db.get_activity_fit_path(conn, activity_id)
     on_disk = Path(stored).is_file() if stored else fit_path.is_file()
@@ -371,6 +373,9 @@ def _sync_activity_fit(
         else:
             db.set_activity_fit_path(conn, activity_id, str(fit_path))
 
+    # Course-shape SVG sits next to the FIT folder; generate once per activity.
+    _sync_activity_fit_thumbnail(conn, settings, activity_id, fit_path)
+
     # Parse once; skip if fit_analyzed_at is already set.
     if not db.activity_needs_fit_analysis(conn, activity_id):
         return
@@ -382,6 +387,29 @@ def _sync_activity_fit(
         raise
     except Exception as exc:
         LOGGER.warning("Failed to analyze FIT for activity %s: %s", activity_id, exc)
+
+
+def _sync_activity_fit_thumbnail(
+    conn: Any,
+    settings: Settings,
+    activity_id: int,
+    fit_path: Path,
+) -> None:
+    """Write a course-shape SVG from the FIT GPS track and store its path."""
+    if not db.activity_needs_fit_thumbnail(conn, activity_id):
+        return
+    thumbnail_path = settings.fit_thumbnails_dir / f"{activity_id}.svg"
+    try:
+        write_course_thumbnail_svg(fit_path, thumbnail_path)
+        db.set_activity_fit_thumbnail_path(conn, activity_id, str(thumbnail_path))
+    except sqlite3.OperationalError:
+        raise
+    except Exception as exc:
+        LOGGER.warning(
+            "Failed to generate FIT thumbnail for activity %s: %s",
+            activity_id,
+            exc,
+        )
 
 
 def _resolve_metric_window(

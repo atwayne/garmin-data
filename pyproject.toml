@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "fitparse",
     "garmin-connect-personal-api-python>=1.1.0",
     "python-dotenv>=1.2.4",
 ]

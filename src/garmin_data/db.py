@@ -72,6 +72,8 @@ CREATE TABLE IF NOT EXISTS activities (
     is_favorite INTEGER,
     summary_json TEXT NOT NULL,
     detail_json TEXT,
+    fit_path TEXT,
+    fit_analyzed_at TEXT,
     synced_at TEXT NOT NULL
 );
 
@@ -79,7 +81,8 @@ CREATE INDEX IF NOT EXISTS idx_activities_calendar_date ON activities(calendar_d
 CREATE INDEX IF NOT EXISTS idx_activities_type_key ON activities(activity_type_key);
 CREATE INDEX IF NOT EXISTS idx_activities_start_local ON activities(start_time_local);
 
--- Lap / split rows from activity detail, useful for pace charts.
+-- DEPRECATED: older syncs stored Personal API splitSummaries (type aggregates) here.
+-- Prefer activity_fit_laps for executed splits. Kept for backward compatibility.
 CREATE TABLE IF NOT EXISTS activity_splits (
     activity_id INTEGER NOT NULL,
     split_index INTEGER NOT NULL,
@@ -93,6 +96,62 @@ CREATE TABLE IF NOT EXISTS activity_splits (
     raw_json TEXT NOT NULL,
     PRIMARY KEY (activity_id, split_index),
     FOREIGN KEY (activity_id) REFERENCES activities(activity_id) ON DELETE CASCADE
+);
+
+-- Executed laps parsed from the downloaded FIT file (real splits for pace charts).
+CREATE TABLE IF NOT EXISTS activity_fit_laps (
+    activity_id INTEGER NOT NULL,
+    lap_index INTEGER NOT NULL,
+    distance_m REAL,
+    duration_s REAL,
+    average_speed_mps REAL,
+    average_pace_s_per_km REAL,
+    average_hr REAL,
+    max_hr REAL,
+    average_cadence REAL,
+    elevation_gain_m REAL,
+    elevation_loss_m REAL,
+    intensity TEXT,
+    lap_trigger TEXT,
+    wkt_step_index INTEGER,
+    start_time TEXT,
+    raw_json TEXT NOT NULL,
+    PRIMARY KEY (activity_id, lap_index),
+    FOREIGN KEY (activity_id) REFERENCES activities(activity_id) ON DELETE CASCADE
+);
+
+-- Structured workout plan attached to an activity (prescription, not execution).
+CREATE TABLE IF NOT EXISTS activity_workouts (
+    activity_id INTEGER NOT NULL,
+    workout_index INTEGER NOT NULL,
+    workout_name TEXT,
+    sport TEXT,
+    manufacturer TEXT,
+    workout_phrase TEXT,
+    time_created TEXT,
+    raw_json TEXT NOT NULL,
+    PRIMARY KEY (activity_id, workout_index),
+    FOREIGN KEY (activity_id) REFERENCES activities(activity_id) ON DELETE CASCADE
+);
+
+-- Individual steps inside activity_workouts for plan-vs-execution comparison.
+CREATE TABLE IF NOT EXISTS activity_workout_steps (
+    activity_id INTEGER NOT NULL,
+    workout_index INTEGER NOT NULL,
+    step_index INTEGER NOT NULL,
+    name TEXT,
+    intensity TEXT,
+    duration_type TEXT,
+    duration_value REAL,
+    target_type TEXT,
+    target_value REAL,
+    target_value_low REAL,
+    target_value_high REAL,
+    notes TEXT,
+    raw_json TEXT NOT NULL,
+    PRIMARY KEY (activity_id, workout_index, step_index),
+    FOREIGN KEY (activity_id, workout_index)
+        REFERENCES activity_workouts(activity_id, workout_index) ON DELETE CASCADE
 );
 
 -- Daily wellness rollups that contextualize training load / recovery.
@@ -209,8 +268,22 @@ def connect(db_path: Path) -> Iterator[sqlite3.Connection]:
 
 
 def init_db(conn: sqlite3.Connection) -> None:
-    """Create tables/indexes if they do not already exist."""
+    """Create tables/indexes if they do not already exist, then migrate columns."""
     conn.executescript(SCHEMA_SQL)
+    _migrate_schema(conn)
+
+
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    """Add columns introduced after the first schema, when missing."""
+    activity_cols = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(activities)").fetchall()
+    }
+    # Older DBs created before FIT support need these nullable columns.
+    if "fit_path" not in activity_cols:
+        conn.execute("ALTER TABLE activities ADD COLUMN fit_path TEXT")
+    if "fit_analyzed_at" not in activity_cols:
+        conn.execute("ALTER TABLE activities ADD COLUMN fit_analyzed_at TEXT")
 
 
 def start_sync_run(
@@ -294,16 +367,77 @@ def activity_is_imported(
     *,
     require_detail: bool = False,
 ) -> bool:
-    """Return True when this activity is already stored (optionally with detail)."""
+    """Return True when this activity is already stored (optionally with detail+FIT)."""
     row = conn.execute(
-        "SELECT detail_json FROM activities WHERE activity_id = ?",
+        """
+        SELECT detail_json, fit_path, fit_analyzed_at
+        FROM activities
+        WHERE activity_id = ?
+        """,
         (activity_id,),
     ).fetchone()
     if row is None:
         return False
-    if require_detail and row["detail_json"] is None:
+    if not require_detail:
+        return True
+    # Detail sync also downloads/parses FIT; treat incomplete FIT as not imported.
+    if row["detail_json"] is None:
+        return False
+    if row["fit_path"] is None or row["fit_analyzed_at"] is None:
         return False
     return True
+
+
+def activity_needs_fit_analysis(conn: sqlite3.Connection, activity_id: int) -> bool:
+    """Return True when FIT laps have not been parsed into SQLite yet."""
+    row = conn.execute(
+        "SELECT fit_analyzed_at FROM activities WHERE activity_id = ?",
+        (activity_id,),
+    ).fetchone()
+    return row is None or row["fit_analyzed_at"] is None
+
+
+def list_activities_needing_fit(
+    conn: sqlite3.Connection,
+    *,
+    limit: int | None = None,
+) -> list[int]:
+    """Return activity IDs that still need FIT download/analysis (newest first)."""
+    sql = """
+        SELECT activity_id
+        FROM activities
+        WHERE fit_analyzed_at IS NULL
+        ORDER BY start_time_local DESC, activity_id DESC
+    """
+    params: tuple[Any, ...] = ()
+    if limit is not None:
+        sql += " LIMIT ?"
+        params = (int(limit),)
+    rows = conn.execute(sql, params).fetchall()
+    return [int(row["activity_id"]) for row in rows]
+
+
+def get_activity_fit_path(conn: sqlite3.Connection, activity_id: int) -> str | None:
+    """Return the stored FIT path for an activity, if any."""
+    row = conn.execute(
+        "SELECT fit_path FROM activities WHERE activity_id = ?",
+        (activity_id,),
+    ).fetchone()
+    if row is None or row["fit_path"] is None:
+        return None
+    return str(row["fit_path"])
+
+
+def set_activity_fit_path(conn: sqlite3.Connection, activity_id: int, fit_path: str) -> None:
+    """Persist the on-disk FIT path for an activity."""
+    conn.execute(
+        """
+        UPDATE activities
+        SET fit_path = ?, synced_at = ?
+        WHERE activity_id = ?
+        """,
+        (fit_path, _utcnow(), activity_id),
+    )
 
 
 def existing_dates(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -470,7 +604,11 @@ def upsert_activity_summary(conn: sqlite3.Connection, activity: dict[str, Any]) 
 
 
 def upsert_activity_detail(conn: sqlite3.Connection, detail: dict[str, Any]) -> None:
-    """Store full activity detail JSON and replace split rows when present."""
+    """Store full activity detail JSON.
+
+    Executed splits come from FIT (`activity_fit_laps`), not from
+    `splitSummaries` on this payload (those are type aggregates only).
+    """
     summary = detail.get("summaryDTO") if isinstance(detail.get("summaryDTO"), dict) else detail
     activity_id = (
         detail.get("activityId")
@@ -494,42 +632,125 @@ def upsert_activity_detail(conn: sqlite3.Connection, detail: dict[str, Any]) -> 
         (json.dumps(detail, ensure_ascii=False), _utcnow(), activity_id),
     )
 
-    splits = (
-        detail.get("splitSummaries")
-        or _nested(detail, "summaryDTO", "splitSummaries")
-        or detail.get("laps")
-        or []
-    )
-    if not isinstance(splits, list):
-        return
 
-    conn.execute("DELETE FROM activity_splits WHERE activity_id = ?", (activity_id,))
-    for index, split in enumerate(splits):
-        if not isinstance(split, dict):
-            continue
+def replace_activity_fit_laps(
+    conn: sqlite3.Connection,
+    activity_id: int,
+    laps: list[dict[str, Any]],
+) -> None:
+    """Replace FIT-derived lap rows and mark the activity as analyzed."""
+    conn.execute("DELETE FROM activity_fit_laps WHERE activity_id = ?", (activity_id,))
+    for lap in laps:
         conn.execute(
             """
-            INSERT INTO activity_splits (
-                activity_id, split_index, distance_m, duration_s, elevation_gain_m,
-                average_speed_mps, average_hr, max_hr, average_cadence, raw_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO activity_fit_laps (
+                activity_id, lap_index, distance_m, duration_s, average_speed_mps,
+                average_pace_s_per_km, average_hr, max_hr, average_cadence,
+                elevation_gain_m, elevation_loss_m, intensity, lap_trigger,
+                wkt_step_index, start_time, raw_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 activity_id,
-                _as_int(split.get("splitIndex") or split.get("lapIndex")) or index,
-                _as_float(split.get("distance")),
-                _as_float(split.get("duration")),
-                _as_float(split.get("elevationGain")),
-                _as_float(split.get("averageSpeed")),
-                _as_float(split.get("averageHR")),
-                _as_float(split.get("maxHR")),
-                _as_float(
-                    split.get("averageRunCadence")
-                    or split.get("averageCadence")
-                ),
-                json.dumps(split, ensure_ascii=False),
+                int(lap["lap_index"]),
+                lap.get("distance_m"),
+                lap.get("duration_s"),
+                lap.get("average_speed_mps"),
+                lap.get("average_pace_s_per_km"),
+                lap.get("average_hr"),
+                lap.get("max_hr"),
+                lap.get("average_cadence"),
+                lap.get("elevation_gain_m"),
+                lap.get("elevation_loss_m"),
+                lap.get("intensity"),
+                lap.get("lap_trigger"),
+                lap.get("wkt_step_index"),
+                lap.get("start_time"),
+                json.dumps(lap.get("raw") or lap, ensure_ascii=False, default=str),
             ),
         )
+    conn.execute(
+        """
+        UPDATE activities
+        SET fit_analyzed_at = ?, synced_at = ?
+        WHERE activity_id = ?
+        """,
+        (_utcnow(), _utcnow(), activity_id),
+    )
+
+
+def replace_activity_workouts(
+    conn: sqlite3.Connection,
+    activity_id: int,
+    workouts: list[dict[str, Any]],
+) -> None:
+    """Replace structured workout plan rows for an activity (may be empty)."""
+    # Delete steps first so FK order stays valid on older SQLite builds.
+    conn.execute(
+        "DELETE FROM activity_workout_steps WHERE activity_id = ?",
+        (activity_id,),
+    )
+    conn.execute(
+        "DELETE FROM activity_workouts WHERE activity_id = ?",
+        (activity_id,),
+    )
+    for workout_index, workout in enumerate(workouts):
+        if not isinstance(workout, dict):
+            continue
+        index = _as_int(workout.get("index"))
+        if index is None:
+            index = workout_index
+        conn.execute(
+            """
+            INSERT INTO activity_workouts (
+                activity_id, workout_index, workout_name, sport, manufacturer,
+                workout_phrase, time_created, raw_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                activity_id,
+                index,
+                workout.get("workoutName"),
+                workout.get("sport"),
+                workout.get("manufacturer"),
+                workout.get("workoutPhrase"),
+                workout.get("timeCreated"),
+                json.dumps(workout, ensure_ascii=False, default=str),
+            ),
+        )
+        steps = workout.get("steps") or []
+        if not isinstance(steps, list):
+            continue
+        for step_pos, step in enumerate(steps):
+            if not isinstance(step, dict):
+                continue
+            step_index = _as_int(step.get("stepIndex"))
+            if step_index is None:
+                step_index = step_pos
+            conn.execute(
+                """
+                INSERT INTO activity_workout_steps (
+                    activity_id, workout_index, step_index, name, intensity,
+                    duration_type, duration_value, target_type, target_value,
+                    target_value_low, target_value_high, notes, raw_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    activity_id,
+                    index,
+                    step_index,
+                    step.get("name"),
+                    step.get("intensity"),
+                    step.get("durationType"),
+                    _as_float(step.get("durationValue")),
+                    step.get("targetType"),
+                    _as_float(step.get("targetValue")),
+                    _as_float(step.get("targetValueLow")),
+                    _as_float(step.get("targetValueHigh")),
+                    step.get("notes"),
+                    json.dumps(step, ensure_ascii=False, default=str),
+                ),
+            )
 
 
 def upsert_daily_summary(conn: sqlite3.Connection, item: dict[str, Any]) -> None:

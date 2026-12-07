@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
+import time
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from garmin_personal_api import GarminPersonalApiClient
@@ -12,6 +15,7 @@ from garmin_data import db
 from garmin_data.client import fetch_daily_summaries, iter_activities, open_garmin_client
 from garmin_data.config import Settings
 from garmin_data.dates import fetch_windows, iso
+from garmin_data.fit import parse_fit_laps, save_activity_fit
 
 LOGGER = logging.getLogger(__name__)
 
@@ -64,6 +68,7 @@ def sync_range(
                 activities_upserted = _sync_activities(
                     conn,
                     client,
+                    settings=settings,
                     start=start,
                     end=end,
                     fetch_details=fetch_details,
@@ -116,16 +121,170 @@ def sync_range(
     }
 
 
+def sync_fit_backfill(
+    settings: Settings,
+    *,
+    limit: int | None = None,
+) -> dict[str, int]:
+    """Backfill FIT files, lap analysis, and workout plans for existing activities.
+
+    Reads activity IDs from the local DB (no activity-list pagination). Use this
+    after upgrading a DB that already has summaries/details but no FIT data.
+    """
+    LOGGER.info("Using SQLite database at %s", settings.db_path)
+    LOGGER.info("FIT directory: %s", settings.fits_dir)
+
+    with db.connect(settings.db_path) as conn:
+        db.init_db(conn)
+        pending = db.list_activities_needing_fit(conn, limit=limit)
+        run_id = db.start_sync_run(
+            conn,
+            mode="fits",
+            start_date=None,
+            end_date=None,
+        )
+        processed = 0
+        try:
+            if not pending:
+                LOGGER.info("No activities need FIT backfill")
+                db.finish_sync_run(
+                    conn,
+                    run_id,
+                    activities_upserted=0,
+                    daily_rows_upserted=0,
+                    status="ok",
+                )
+                return {"activities_processed": 0, "activities_pending": 0}
+
+            LOGGER.info("FIT backfill pending: %s activities", len(pending))
+            with open_garmin_client(settings) as client:
+                for index, activity_id in enumerate(pending, start=1):
+                    # Skip re-fetching detail_json when already present; still
+                    # pull workout plan + FIT for plan-vs-execution data.
+                    # OneDrive-hosted DBs can raise transient disk I/O errors;
+                    # retry a few times then continue so one failure cannot abort
+                    # the whole backfill.
+                    try:
+                        _backfill_activity_fit_and_workout(
+                            conn,
+                            client,
+                            settings,
+                            activity_id,
+                        )
+                        processed += 1
+                    except sqlite3.OperationalError as exc:
+                        LOGGER.warning(
+                            "SQLite disk error on activity %s after retries: %s",
+                            activity_id,
+                            exc,
+                        )
+                    if index % 10 == 0 or index == len(pending):
+                        _commit_with_retry(conn)
+                        LOGGER.info(
+                            "FIT backfill progress %s/%s (ok=%s)",
+                            index,
+                            len(pending),
+                            processed,
+                        )
+            _commit_with_retry(conn)
+            db.finish_sync_run(
+                conn,
+                run_id,
+                activities_upserted=processed,
+                daily_rows_upserted=0,
+                status="ok",
+            )
+        except Exception as exc:
+            db.finish_sync_run(
+                conn,
+                run_id,
+                activities_upserted=processed,
+                daily_rows_upserted=0,
+                status="error",
+                error=str(exc),
+            )
+            raise
+
+    remaining = 0
+    with db.connect(settings.db_path) as conn:
+        remaining = len(db.list_activities_needing_fit(conn))
+    return {
+        "activities_processed": processed,
+        "activities_pending": remaining,
+    }
+
+
+def _commit_with_retry(conn: Any, *, attempts: int = 5) -> None:
+    """Commit with short retries for transient OneDrive/SQLite disk I/O errors."""
+    delay = 0.5
+    for attempt in range(1, attempts + 1):
+        try:
+            conn.commit()
+            return
+        except sqlite3.OperationalError as exc:
+            if attempt >= attempts:
+                raise
+            LOGGER.warning(
+                "Commit disk I/O error (attempt %s/%s): %s; retrying",
+                attempt,
+                attempts,
+                exc,
+            )
+            time.sleep(delay)
+            delay = min(delay * 2, 5.0)
+
+
+def _backfill_activity_fit_and_workout(
+    conn: Any,
+    client: GarminPersonalApiClient,
+    settings: Settings,
+    activity_id: int,
+) -> None:
+    """Fetch workout plan + FIT for one already-stored activity."""
+    delay = 0.5
+    last_error: Exception | None = None
+    for attempt in range(1, 4):
+        try:
+            try:
+                workouts = client.get_activity_workouts(activity_id)
+                workout_list = workouts if isinstance(workouts, list) else []
+                db.replace_activity_workouts(conn, activity_id, workout_list)
+            except sqlite3.OperationalError:
+                raise
+            except Exception as exc:
+                LOGGER.warning(
+                    "Failed to fetch activity %s workouts: %s",
+                    activity_id,
+                    exc,
+                )
+
+            _sync_activity_fit(conn, client, settings, activity_id)
+            return
+        except sqlite3.OperationalError as exc:
+            last_error = exc
+            LOGGER.warning(
+                "Transient SQLite error for activity %s (attempt %s/3): %s",
+                activity_id,
+                attempt,
+                exc,
+            )
+            time.sleep(delay)
+            delay = min(delay * 2, 5.0)
+    assert last_error is not None
+    raise last_error
+
+
 def _sync_activities(
     conn: Any,
     client: GarminPersonalApiClient,
     *,
+    settings: Settings,
     start: date | None,
     end: date | None,
     fetch_details: bool,
     skip_existing: bool,
 ) -> int:
-    """Download activity summaries (and optional detail/splits) for the window."""
+    """Download activity summaries (and optional detail/FIT/workout plan)."""
     count = 0
     skipped = 0
     for activity in iter_activities(client, start_date=start, end_date=end):
@@ -146,14 +305,9 @@ def _sync_activities(
         db.upsert_activity_summary(conn, activity)
         count += 1
 
-        # Detail payloads include splits useful for pace charts on a future web UI.
+        # Detail + workout plan + FIT download/parse for executed laps.
         if fetch_details:
-            try:
-                detail = client.get_activity(activity_id)
-                if isinstance(detail, dict):
-                    db.upsert_activity_detail(conn, detail)
-            except Exception as exc:  # keep summary even if detail fails
-                LOGGER.warning("Failed to fetch activity %s detail: %s", activity_id, exc)
+            _sync_activity_details(conn, client, settings, activity_id)
 
         if count % 25 == 0:
             conn.commit()
@@ -162,6 +316,72 @@ def _sync_activities(
     conn.commit()
     LOGGER.info("Activities upserted: %s (skipped existing: %s)", count, skipped)
     return count
+
+
+def _sync_activity_details(
+    conn: Any,
+    client: GarminPersonalApiClient,
+    settings: Settings,
+    activity_id: int,
+) -> None:
+    """Fetch detail JSON, workout plan, and FIT file/laps for one activity."""
+    try:
+        detail = client.get_activity(activity_id)
+        if isinstance(detail, dict):
+            db.upsert_activity_detail(conn, detail)
+    except Exception as exc:  # keep summary even if detail fails
+        LOGGER.warning("Failed to fetch activity %s detail: %s", activity_id, exc)
+
+    try:
+        workouts = client.get_activity_workouts(activity_id)
+        workout_list = workouts if isinstance(workouts, list) else []
+        db.replace_activity_workouts(conn, activity_id, workout_list)
+    except Exception as exc:
+        LOGGER.warning("Failed to fetch activity %s workouts: %s", activity_id, exc)
+
+    _sync_activity_fit(conn, client, settings, activity_id)
+
+
+def _sync_activity_fit(
+    conn: Any,
+    client: GarminPersonalApiClient,
+    settings: Settings,
+    activity_id: int,
+) -> None:
+    """Ensure the FIT file is on disk and laps are parsed into SQLite."""
+    fit_path = settings.fits_dir / f"{activity_id}.fit"
+    stored = db.get_activity_fit_path(conn, activity_id)
+    on_disk = Path(stored).is_file() if stored else fit_path.is_file()
+
+    # Download only when we do not already have the extracted FIT file.
+    if not on_disk:
+        try:
+            zip_bytes = client.download_activity(activity_id)
+            save_activity_fit(zip_bytes, fit_path)
+            db.set_activity_fit_path(conn, activity_id, str(fit_path))
+        except sqlite3.OperationalError:
+            raise
+        except Exception as exc:
+            LOGGER.warning("Failed to download FIT for activity %s: %s", activity_id, exc)
+            return
+    else:
+        # Reuse existing file path (normalize to configured fits dir when present).
+        if stored and Path(stored).is_file():
+            fit_path = Path(stored)
+        else:
+            db.set_activity_fit_path(conn, activity_id, str(fit_path))
+
+    # Parse once; skip if fit_analyzed_at is already set.
+    if not db.activity_needs_fit_analysis(conn, activity_id):
+        return
+    try:
+        laps = parse_fit_laps(fit_path)
+        db.replace_activity_fit_laps(conn, activity_id, laps)
+        LOGGER.info("Parsed %s FIT laps for activity %s", len(laps), activity_id)
+    except sqlite3.OperationalError:
+        raise
+    except Exception as exc:
+        LOGGER.warning("Failed to analyze FIT for activity %s: %s", activity_id, exc)
 
 
 def _resolve_metric_window(

@@ -33,6 +33,13 @@ def test_resolve_window_bare_continue() -> None:
     assert start is None and end is None
 
 
+def test_resolve_window_fits() -> None:
+    # Local FIT/workout backfill mode has no date window.
+    mode, start, end = resolve_window(["fits"])
+    assert mode == "fits"
+    assert start is None and end is None
+
+
 def test_resolve_continue_window_excludes_last_synced_day() -> None:
     # Prior sync through Friday -> resume Saturday..today.
     window = resolve_continue_window(

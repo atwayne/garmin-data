@@ -20,6 +20,7 @@ class Settings:
 
     api_key: str
     db_path: Path
+    fits_dir: Path
     http_timeout: float
     proxy_url: str
 
@@ -48,6 +49,16 @@ def load_settings() -> Settings:
         db_path = PROJECT_ROOT / db_path
     db_path = db_path.resolve()
 
+    # FIT files default to <db_dir>/fits; override with GARMIN_FITS_DIR.
+    fits_raw = os.getenv("GARMIN_FITS_DIR", "").strip()
+    if fits_raw:
+        fits_dir = Path(fits_raw).expanduser()
+        if not fits_dir.is_absolute():
+            fits_dir = PROJECT_ROOT / fits_dir
+        fits_dir = fits_dir.resolve()
+    else:
+        fits_dir = (db_path.parent / "fits").resolve()
+
     timeout_raw = os.getenv("GARMIN_HTTP_TIMEOUT", "30").strip()
     try:
         http_timeout = float(timeout_raw)
@@ -61,6 +72,7 @@ def load_settings() -> Settings:
     return Settings(
         api_key=api_key,
         db_path=db_path,
+        fits_dir=fits_dir,
         http_timeout=http_timeout,
         proxy_url=proxy_url,
     )

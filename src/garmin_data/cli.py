@@ -1,4 +1,4 @@
-"""CLI entry point: `sync` / `sync today` / `sync all` / `sync YYYYMMDD [YYYYMMDD]`."""
+"""CLI entry point: `sync` / `sync today` / `sync all` / `sync fits` / dates."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from datetime import date, timedelta
 from garmin_data import db
 from garmin_data.config import load_settings
 from garmin_data.dates import parse_cli_date
-from garmin_data.sync import sync_range
+from garmin_data.sync import sync_fit_backfill, sync_range
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -19,7 +19,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="sync",
         description=(
             "Download Garmin Connect Personal API data into a local SQLite database. "
-            "Examples: sync | sync today | sync all | sync 20250607 | "
+            "Examples: sync | sync today | sync all | sync fits | sync 20250607 | "
             "sync 20250607 20250608"
         ),
     )
@@ -27,14 +27,20 @@ def build_parser() -> argparse.ArgumentParser:
         "target",
         nargs="*",
         help=(
-            "Optional: today | all | YYYYMMDD [YYYYMMDD]. "
+            "Optional: today | all | fits | YYYYMMDD [YYYYMMDD]. "
             "With no target, continue from the day after last_synced_end_date through today."
         ),
     )
     parser.add_argument(
         "--no-details",
         action="store_true",
-        help="Skip per-activity detail/split fetches (faster, summary only).",
+        help="Skip per-activity detail / workout / FIT fetches (faster, summary only).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="For `sync fits` only: process at most N activities (newest first).",
     )
     parser.add_argument(
         "-v",
@@ -66,6 +72,11 @@ def resolve_window(tokens: list[str]) -> tuple[str, date | None, date | None]:
             raise ValueError("'sync all' does not take extra dates")
         return "all", None, None
 
+    if head == "fits":
+        if len(tokens) != 1:
+            raise ValueError("'sync fits' does not take extra dates")
+        return "fits", None, None
+
     if len(tokens) == 1:
         day = parse_cli_date(tokens[0])
         return "day", day, day
@@ -78,7 +89,7 @@ def resolve_window(tokens: list[str]) -> tuple[str, date | None, date | None]:
         return "range", start, end
 
     raise ValueError(
-        "Expected: sync | sync today | sync all | sync YYYYMMDD | "
+        "Expected: sync | sync today | sync all | sync fits | sync YYYYMMDD | "
         "sync YYYYMMDD YYYYMMDD"
     )
 
@@ -122,8 +133,25 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
+    if args.limit is not None and mode != "fits":
+        parser.error("--limit is only valid with `sync fits`")
+    if args.limit is not None and args.limit <= 0:
+        parser.error("--limit must be > 0")
+
     settings = load_settings()
     print(f"Database: {settings.db_path}")
+
+    # Local-DB FIT/workout backfill for activities imported before FIT support.
+    if mode == "fits":
+        print(f"FIT directory: {settings.fits_dir}")
+        print("Backfilling FIT + workout plans for activities missing fit_analyzed_at")
+        stats = sync_fit_backfill(settings, limit=args.limit)
+        print(
+            "Done. "
+            f"processed={stats['activities_processed']} "
+            f"still_pending={stats['activities_pending']}"
+        )
+        return 0
 
     # Bare `sync` continues from the day after the last successful synced end.
     if mode == "continue":

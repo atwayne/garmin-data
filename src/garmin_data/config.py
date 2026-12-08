@@ -50,25 +50,22 @@ def load_settings() -> Settings:
         db_path = PROJECT_ROOT / db_path
     db_path = db_path.resolve()
 
-    # FIT files default to <db_dir>/fits; override with GARMIN_FITS_DIR.
-    fits_raw = os.getenv("GARMIN_FITS_DIR", "").strip()
-    if fits_raw:
-        fits_dir = Path(fits_raw).expanduser()
-        if not fits_dir.is_absolute():
-            fits_dir = PROJECT_ROOT / fits_dir
-        fits_dir = fits_dir.resolve()
-    else:
-        fits_dir = (db_path.parent / "fits").resolve()
+    # FIT files: DB stores filename only; join with this root at read time.
+    # Default matches the shared OneDrive garmin-data layout.
+    default_fits_dir = "~/OneDrive/marathon/garmin-data/fits"
+    fits_raw = os.getenv("GARMIN_FITS_DIR", "").strip() or default_fits_dir
+    fits_dir = Path(fits_raw).expanduser()
+    if not fits_dir.is_absolute():
+        fits_dir = PROJECT_ROOT / fits_dir
+    fits_dir = fits_dir.resolve()
 
-    # Course thumbnails live next to the FIT folder by default.
-    thumbs_raw = os.getenv("GARMIN_FIT_THUMBNAILS_DIR", "").strip()
-    if thumbs_raw:
-        fit_thumbnails_dir = Path(thumbs_raw).expanduser()
-        if not fit_thumbnails_dir.is_absolute():
-            fit_thumbnails_dir = PROJECT_ROOT / fit_thumbnails_dir
-        fit_thumbnails_dir = fit_thumbnails_dir.resolve()
-    else:
-        fit_thumbnails_dir = (fits_dir.parent / "fit_thumbnails").resolve()
+    # Course thumbnails: same pattern — filename in DB, root from config.
+    default_thumbs_dir = "~/OneDrive/marathon/garmin-data/fit_thumbnails"
+    thumbs_raw = os.getenv("GARMIN_FIT_THUMBNAILS_DIR", "").strip() or default_thumbs_dir
+    fit_thumbnails_dir = Path(thumbs_raw).expanduser()
+    if not fit_thumbnails_dir.is_absolute():
+        fit_thumbnails_dir = PROJECT_ROOT / fit_thumbnails_dir
+    fit_thumbnails_dir = fit_thumbnails_dir.resolve()
 
     timeout_raw = os.getenv("GARMIN_HTTP_TIMEOUT", "30").strip()
     try:

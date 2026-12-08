@@ -35,7 +35,7 @@ Bare `sync` continues from the day after `last_synced_end_date` through today (i
 
 Data is written to `data/garmin.db` by default. Set `GARMIN_DB_PATH` in `.env` to use another SQLite file (supports `~` and absolute paths).
 
-Downloaded FIT files go to `<db_dir>/fits/{activity_id}.fit` by default (`GARMIN_FITS_DIR`). After each FIT is on disk, a map-free course-shape SVG is written to the sibling folder `<db_dir>/fit_thumbnails/{activity_id}.svg` (`GARMIN_FIT_THUMBNAILS_DIR`) and stored on the activity as `fit_thumbnail_path`. Schema notes for consumers (e.g. `garmin-report`) live in [`wiki/database-schema.md`](wiki/database-schema.md).
+Downloaded FIT files go to `~/OneDrive/marathon/garmin-data/fits/{activity_id}.fit` by default (`GARMIN_FITS_DIR`). After each FIT is on disk, a map-free course-shape SVG is written to `~/OneDrive/marathon/garmin-data/fit_thumbnails/{activity_id}.svg` (`GARMIN_FIT_THUMBNAILS_DIR`). The DB stores **filenames only** in `fit_path` / `fit_thumbnail_path`; join with the configured root dirs for full paths. Schema notes for consumers (e.g. `garmin-report`) live in [`wiki/database-schema.md`](wiki/database-schema.md).
 
 ## Proxy on timeout / rate limits
 

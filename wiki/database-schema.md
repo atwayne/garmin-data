@@ -2,7 +2,20 @@
 
 This wiki tracks SQLite schema changes in `garmin-data` so `../garmin-report` can consume new fields safely.
 
-Default DB path comes from `GARMIN_DB_PATH`. FIT files default to `<db_dir>/fits/` (`GARMIN_FITS_DIR` override). Course-shape thumbnails default to `<fits_parent>/fit_thumbnails/` (`GARMIN_FIT_THUMBNAILS_DIR` override) — i.e. a sibling folder of `fits/`.
+Default DB path comes from `GARMIN_DB_PATH`. FIT files default to `~/OneDrive/marathon/garmin-data/fits/` (`GARMIN_FITS_DIR`). Course-shape thumbnails default to `~/OneDrive/marathon/garmin-data/fit_thumbnails/` (`GARMIN_FIT_THUMBNAILS_DIR`). Columns `fit_path` / `fit_thumbnail_path` store **filenames only**; join with those roots for the full path.
+
+## 2026-12-08 — Filename-only FIT / thumbnail paths
+
+### Why
+
+Absolute paths break when the data root moves. Store `{activity_id}.fit` / `{activity_id}.svg` in SQLite and resolve against `GARMIN_FITS_DIR` / `GARMIN_FIT_THUMBNAILS_DIR` at read time. Opening the DB runs a one-shot rewrite of any absolute values still in those columns.
+
+### Consumer join
+
+```text
+full_fit = GARMIN_FITS_DIR / activities.fit_path
+full_thumb = GARMIN_FIT_THUMBNAILS_DIR / activities.fit_thumbnail_path
+```
 
 ## 2026-12-07 — FIT course-shape thumbnails
 
@@ -14,14 +27,14 @@ Activity list UIs need a compact course silhouette without map tiles. After a FI
 
 | Column | Type | Meaning |
 | --- | --- | --- |
-| `fit_thumbnail_path` | TEXT | Absolute path to `fit_thumbnails/{activity_id}.svg`; `NULL` = not generated yet |
+| `fit_thumbnail_path` | TEXT | Filename only (`{activity_id}.svg`); join with `GARMIN_FIT_THUMBNAILS_DIR`; `NULL` = not generated yet |
 
 ### On-disk layout
 
 | Artifact | Default path |
 | --- | --- |
-| FIT | `<db_dir>/fits/{activity_id}.fit` |
-| Thumbnail SVG | `<db_dir>/fit_thumbnails/{activity_id}.svg` |
+| FIT | `~/OneDrive/marathon/garmin-data/fits/{activity_id}.fit` |
+| Thumbnail SVG | `~/OneDrive/marathon/garmin-data/fit_thumbnails/{activity_id}.svg` |
 
 Indoor / no-GPS activities still get a small placeholder SVG so the path can be set and backfill can complete.
 
@@ -41,7 +54,7 @@ FROM activities
 WHERE activity_id = ?;
 ```
 
-UI tip: use `fit_thumbnail_path` as an `<img src>` (or inline the SVG). For forced app themes that ignore OS `prefers-color-scheme`, prefer inlining and overriding `.course { stroke: … }`.
+UI tip: resolve `GARMIN_FIT_THUMBNAILS_DIR / fit_thumbnail_path` for `<img src>` (or inline the SVG). For forced app themes that ignore OS `prefers-color-scheme`, prefer inlining and overriding `.course { stroke: … }`.
 
 ### Migrating an existing DB
 
@@ -65,7 +78,7 @@ Personal API `get_activity` only exposes `splitSummaries`: aggregates by split t
 
 | Column | Type | Meaning |
 | --- | --- | --- |
-| `fit_path` | TEXT | Absolute path to the extracted `.fit` file on disk |
+| `fit_path` | TEXT | Filename only (`{activity_id}.fit`); join with `GARMIN_FITS_DIR` for the full path |
 | `fit_analyzed_at` | TEXT | ISO UTC timestamp when FIT laps were parsed into SQLite; `NULL` = not analyzed yet |
 
 Existing columns unchanged (`summary_json`, `detail_json`, …). `detail_json` may still contain `splitSummaries`; do **not** use those for pace charts.
@@ -159,7 +172,7 @@ FROM activity_workout_steps
 WHERE activity_id = ?
 ORDER BY workout_index, step_index;
 
--- FIT file + course thumbnail location
+-- FIT / thumbnail filenames (join with GARMIN_FITS_DIR / GARMIN_FIT_THUMBNAILS_DIR)
 SELECT fit_path, fit_thumbnail_path, fit_analyzed_at FROM activities WHERE activity_id = ?;
 ```
 

@@ -287,6 +287,43 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE activities ADD COLUMN fit_thumbnail_path TEXT")
     if "fit_analyzed_at" not in activity_cols:
         conn.execute("ALTER TABLE activities ADD COLUMN fit_analyzed_at TEXT")
+    # Absolute paths → filename only (full path = config root + filename).
+    _migrate_fit_paths_to_filenames(conn)
+
+
+def _stored_filename(path_or_name: str) -> str:
+    """Normalize a path or name down to the basename stored in SQLite."""
+    return Path(path_or_name).name
+
+
+def _migrate_fit_paths_to_filenames(conn: sqlite3.Connection) -> None:
+    """Rewrite absolute fit_path / fit_thumbnail_path values to filenames only."""
+    rows = conn.execute(
+        """
+        SELECT activity_id, fit_path, fit_thumbnail_path
+        FROM activities
+        WHERE fit_path IS NOT NULL OR fit_thumbnail_path IS NOT NULL
+        """
+    ).fetchall()
+    for row in rows:
+        activity_id = int(row["activity_id"])
+        fit_path = row["fit_path"]
+        thumb_path = row["fit_thumbnail_path"]
+        # Only touch columns that still contain directory separators.
+        if fit_path is not None:
+            new_fit = _stored_filename(str(fit_path))
+            if new_fit != fit_path:
+                conn.execute(
+                    "UPDATE activities SET fit_path = ? WHERE activity_id = ?",
+                    (new_fit, activity_id),
+                )
+        if thumb_path is not None:
+            new_thumb = _stored_filename(str(thumb_path))
+            if new_thumb != thumb_path:
+                conn.execute(
+                    "UPDATE activities SET fit_thumbnail_path = ? WHERE activity_id = ?",
+                    (new_thumb, activity_id),
+                )
 
 
 def start_sync_run(
@@ -435,25 +472,41 @@ def list_activities_needing_fit(
 
 
 def get_activity_fit_path(conn: sqlite3.Connection, activity_id: int) -> str | None:
-    """Return the stored FIT path for an activity, if any."""
+    """Return the stored FIT filename for an activity, if any."""
     row = conn.execute(
         "SELECT fit_path FROM activities WHERE activity_id = ?",
         (activity_id,),
     ).fetchone()
     if row is None or row["fit_path"] is None:
         return None
-    return str(row["fit_path"])
+    # Defense in depth: older rows may still hold an absolute path until migrate.
+    return _stored_filename(str(row["fit_path"]))
+
+
+def get_activity_fit_thumbnail_path(
+    conn: sqlite3.Connection,
+    activity_id: int,
+) -> str | None:
+    """Return the stored course-shape SVG filename for an activity, if any."""
+    row = conn.execute(
+        "SELECT fit_thumbnail_path FROM activities WHERE activity_id = ?",
+        (activity_id,),
+    ).fetchone()
+    if row is None or row["fit_thumbnail_path"] is None:
+        return None
+    return _stored_filename(str(row["fit_thumbnail_path"]))
 
 
 def set_activity_fit_path(conn: sqlite3.Connection, activity_id: int, fit_path: str) -> None:
-    """Persist the on-disk FIT path for an activity."""
+    """Persist the FIT filename (basename only) for an activity."""
+    # Callers may pass a full path; only the filename is stored.
     conn.execute(
         """
         UPDATE activities
         SET fit_path = ?, synced_at = ?
         WHERE activity_id = ?
         """,
-        (fit_path, _utcnow(), activity_id),
+        (_stored_filename(fit_path), _utcnow(), activity_id),
     )
 
 
@@ -462,14 +515,14 @@ def set_activity_fit_thumbnail_path(
     activity_id: int,
     thumbnail_path: str,
 ) -> None:
-    """Persist the on-disk course-shape SVG path for an activity."""
+    """Persist the course-shape SVG filename (basename only) for an activity."""
     conn.execute(
         """
         UPDATE activities
         SET fit_thumbnail_path = ?, synced_at = ?
         WHERE activity_id = ?
         """,
-        (thumbnail_path, _utcnow(), activity_id),
+        (_stored_filename(thumbnail_path), _utcnow(), activity_id),
     )
 
 

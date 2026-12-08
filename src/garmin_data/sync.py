@@ -351,27 +351,26 @@ def _sync_activity_fit(
     activity_id: int,
 ) -> None:
     """Ensure FIT is on disk, course thumbnail exists, and laps are parsed."""
-    fit_path = settings.fits_dir / f"{activity_id}.fit"
+    # DB stores filename only; full path = configured fits root + filename.
+    fit_filename = f"{activity_id}.fit"
+    fit_path = settings.fits_dir / fit_filename
     stored = db.get_activity_fit_path(conn, activity_id)
-    on_disk = Path(stored).is_file() if stored else fit_path.is_file()
+    on_disk = fit_path.is_file()
 
     # Download only when we do not already have the extracted FIT file.
     if not on_disk:
         try:
             zip_bytes = client.download_activity(activity_id)
             save_activity_fit(zip_bytes, fit_path)
-            db.set_activity_fit_path(conn, activity_id, str(fit_path))
+            db.set_activity_fit_path(conn, activity_id, fit_filename)
         except sqlite3.OperationalError:
             raise
         except Exception as exc:
             LOGGER.warning("Failed to download FIT for activity %s: %s", activity_id, exc)
             return
-    else:
-        # Reuse existing file path (normalize to configured fits dir when present).
-        if stored and Path(stored).is_file():
-            fit_path = Path(stored)
-        else:
-            db.set_activity_fit_path(conn, activity_id, str(fit_path))
+    elif not stored:
+        # File exists on disk but DB row was never stamped — record the filename.
+        db.set_activity_fit_path(conn, activity_id, fit_filename)
 
     # Course-shape SVG sits next to the FIT folder; generate once per activity.
     _sync_activity_fit_thumbnail(conn, settings, activity_id, fit_path)
@@ -395,13 +394,15 @@ def _sync_activity_fit_thumbnail(
     activity_id: int,
     fit_path: Path,
 ) -> None:
-    """Write a course-shape SVG from the FIT GPS track and store its path."""
+    """Write a course-shape SVG from the FIT GPS track and store its filename."""
     if not db.activity_needs_fit_thumbnail(conn, activity_id):
         return
-    thumbnail_path = settings.fit_thumbnails_dir / f"{activity_id}.svg"
+    # DB stores basename; consumers join with GARMIN_FIT_THUMBNAILS_DIR.
+    thumbnail_filename = f"{activity_id}.svg"
+    thumbnail_path = settings.fit_thumbnails_dir / thumbnail_filename
     try:
         write_course_thumbnail_svg(fit_path, thumbnail_path)
-        db.set_activity_fit_thumbnail_path(conn, activity_id, str(thumbnail_path))
+        db.set_activity_fit_thumbnail_path(conn, activity_id, thumbnail_filename)
     except sqlite3.OperationalError:
         raise
     except Exception as exc:

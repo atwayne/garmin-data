@@ -1,0 +1,15 @@
+# Keep the build context to source and the lockfile.
+.git
+.venv
+.pytest_cache
+.mypy_cache
+.ruff_cache
+**/__pycache__
+*.py[cod]
+data
+*.db
+.env
+.env.*
+tests
+wiki
+.DS_Store

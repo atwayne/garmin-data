@@ -27,8 +27,12 @@ DAILY_SUMMARY_CHUNK_DAYS = 30
 SLEEP_CHUNK_DAYS = 28
 HRV_CHUNK_DAYS = 28
 VO2_CHUNK_DAYS = 28
+HEART_RATE_CHUNK_DAYS = 28
 STEPS_STRESS_CHUNK_DAYS = 28
 BODY_BATTERY_CHUNK_DAYS = 28
+
+# Personal API maxmet / heartRateZones sport keys are upper-case.
+RUNNING_SPORT = "RUNNING"
 
 
 def sync_range(
@@ -446,6 +450,8 @@ def _sync_daily_metrics(
     total += _sync_sleep(conn, client, start, end, skip_existing)
     total += _sync_hrv(conn, client, start, end, skip_existing)
     total += _sync_vo2(conn, client, start, end, skip_existing)
+    total += _sync_heart_rate(conn, client, start, end, skip_existing)
+    total += _sync_heart_rate_zones(conn, client)
     total += _sync_steps(conn, client, start, end, skip_existing)
     total += _sync_stress(conn, client, start, end, skip_existing)
     total += _sync_body_battery(conn, client, start, end, skip_existing)
@@ -590,7 +596,7 @@ def _sync_vo2(
     end: date,
     skip_existing: bool,
 ) -> int:
-    """Sync VO2 max metrics (running-focused) in chunks."""
+    """Sync VO2 max metrics (RUNNING only) from maxmet/daily."""
     count = 0
     for chunk_start, chunk_end in _metric_windows(
         conn,
@@ -605,15 +611,71 @@ def _sync_vo2(
             payload = client.get_daily_vo2_max(
                 iso(chunk_start),
                 iso(chunk_end),
-                sport=["running"],
+                sport=[RUNNING_SPORT],
             )
-            for item in _as_list(payload):
-                if isinstance(item, dict):
-                    db.upsert_daily_vo2_max(conn, item)
-                    count += 1
+            # Flatten nested {generic,cycling} wrappers into sport/day rows.
+            for item in db.normalize_vo2_max_items(payload):
+                sport = str(item.get("sport") or "").upper()
+                # Defense in depth: keep only RUNNING even if the filter is ignored.
+                if sport and sport != RUNNING_SPORT:
+                    continue
+                db.upsert_daily_vo2_max(conn, item)
+                count += 1
         except Exception as exc:
             LOGGER.warning("VO2 max range %s..%s failed: %s", chunk_start, chunk_end, exc)
         conn.commit()
+    return count
+
+
+def _sync_heart_rate(
+    conn: Any,
+    client: GarminPersonalApiClient,
+    start: date,
+    end: date,
+    skip_existing: bool,
+) -> int:
+    """Sync dailyHeartRate min/max/resting values day-by-day."""
+    count = 0
+    existing = db.existing_dates(conn, "daily_heart_rate") if skip_existing else set()
+    for chunk_start, chunk_end in _metric_windows(
+        conn,
+        "daily_heart_rate",
+        start,
+        end,
+        max_days=HEART_RATE_CHUNK_DAYS,
+        skip_existing=skip_existing,
+    ):
+        LOGGER.info("Daily heart rate %s .. %s", chunk_start, chunk_end)
+        day = chunk_start
+        while day <= chunk_end:
+            if skip_existing and day.isoformat() in existing:
+                day += timedelta(days=1)
+                continue
+            try:
+                payload = client.get_daily_heart_rate(iso(day))
+                if isinstance(payload, dict):
+                    db.upsert_daily_heart_rate(conn, payload)
+                    count += 1
+            except Exception as exc:
+                LOGGER.debug("No daily heart rate for %s: %s", day, exc)
+            day += timedelta(days=1)
+        conn.commit()
+    return count
+
+
+def _sync_heart_rate_zones(conn: Any, client: GarminPersonalApiClient) -> int:
+    """Fetch current HR zones and persist the RUNNING profile."""
+    LOGGER.info("Heart rate zones (RUNNING)")
+    count = 0
+    try:
+        payload = client.get_heart_rate_zones()
+        items = payload if isinstance(payload, list) else _as_list(payload)
+        for item in items:
+            if isinstance(item, dict) and db.upsert_heart_rate_zones(conn, item):
+                count += 1
+    except Exception as exc:
+        LOGGER.warning("Heart rate zones fetch failed: %s", exc)
+    conn.commit()
     return count
 
 
@@ -721,6 +783,7 @@ def _as_list(payload: Any) -> list[Any]:
     if isinstance(payload, dict):
         for key in (
             "data",
+            "results",
             "dailySleepDTO",
             "hrvSummaries",
             "entries",

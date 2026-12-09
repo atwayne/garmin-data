@@ -59,7 +59,9 @@ HTTP `429` responses wait **3 seconds** and retry (up to 20 times) before failin
 | `activity_splits` | Deprecated: old `splitSummaries` aggregates |
 | `daily_summaries` | Steps, calories, intensity, resting HR |
 | `daily_sleep` / `daily_hrv` / `daily_body_battery` | Recovery context |
-| `daily_vo2_max` / `daily_steps` / `daily_stress` | Fitness & load trends |
+| `daily_heart_rate` | Min / max / resting HR from `dailyHeartRate` |
+| `heart_rate_zones` | Current `RUNNING` zone floors |
+| `daily_vo2_max` / `daily_steps` / `daily_stress` | Fitness & load trends (`RUNNING` VO₂) |
 | `sync_runs` / `sync_meta` | Sync audit trail |
 
 Raw Garmin JSON is kept alongside denormalized columns so a web layer can query either.

@@ -4,6 +4,62 @@ This wiki tracks SQLite schema changes in `garmin-data` so `../garmin-report` ca
 
 Default DB path comes from `GARMIN_DB_PATH`. FIT files default to `~/OneDrive/marathon/garmin-data/fits/` (`GARMIN_FITS_DIR`). Course-shape thumbnails default to `~/OneDrive/marathon/garmin-data/fit_thumbnails/` (`GARMIN_FIT_THUMBNAILS_DIR`). Columns `fit_path` / `fit_thumbnail_path` store **filenames only**; join with those roots for the full path.
 
+## 2026-12-09 — Daily heart rate, RUNNING HR zones, VO₂ max fix
+
+### Why
+
+Personal API endpoints for daily heart rate, heart-rate zones, and maxmet VO₂ max are now part of the sync flow. Older VO₂ upserts skipped rows because Garmin nests metrics under `{generic, cycling}` without a top-level `calendarDate`.
+
+### New table: `daily_heart_rate`
+
+From `GET /wellness-service/wellness/dailyHeartRate` (one request per day).
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `calendar_date` | TEXT PK | Local calendar day |
+| `min_hr` / `max_hr` | REAL | Day min/max bpm (may be null) |
+| `resting_hr` | REAL | Resting bpm |
+| `last_seven_days_avg_resting_hr` | REAL | 7-day resting average |
+| `raw_json` | TEXT | Full API payload |
+| `synced_at` | TEXT | ISO UTC |
+
+### New table: `heart_rate_zones`
+
+From `GET /biometric-service/heartRateZones/v2`. Sync keeps **RUNNING** only (one row, overwritten each sync).
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `sport` | TEXT PK | `RUNNING` |
+| `training_method` | TEXT | e.g. `LACTATE_THRESHOLD` |
+| `resting_hr_used` / `max_hr_used` / `lactate_threshold_hr_used` | REAL | Inputs used to build zones |
+| `zone1_floor` … `zone5_floor` | REAL | Zone floor bpm |
+| `resting_hr_auto_update_used` | INTEGER | 0/1 |
+| `raw_json` / `synced_at` | TEXT | Full zone object + sync time |
+
+### `daily_vo2_max` — payload fix
+
+Still keyed by `(calendar_date, sport)`. Sync requests `sport=RUNNING`, flattens nested maxmet blocks, and stores `sport='RUNNING'`. Prefer `vo2MaxPreciseValue` when present.
+
+```sql
+SELECT calendar_date, vo2_max, sport
+FROM daily_vo2_max
+WHERE sport = 'RUNNING'
+ORDER BY calendar_date;
+
+SELECT min_hr, max_hr, resting_hr
+FROM daily_heart_rate
+WHERE calendar_date = ?;
+
+SELECT zone1_floor, zone2_floor, zone3_floor, zone4_floor, zone5_floor,
+       lactate_threshold_hr_used, max_hr_used
+FROM heart_rate_zones
+WHERE sport = 'RUNNING';
+```
+
+Re-sync a date range (or `sync all`) to backfill `daily_heart_rate` / fix empty `daily_vo2_max`. HR zones refresh on every sync that pulls daily metrics.
+
+---
+
 ## 2026-12-08 — Filename-only FIT / thumbnail paths
 
 ### Why

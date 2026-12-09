@@ -209,12 +209,41 @@ CREATE TABLE IF NOT EXISTS daily_hrv (
 
 CREATE TABLE IF NOT EXISTS daily_vo2_max (
     calendar_date TEXT NOT NULL,
-    sport TEXT NOT NULL DEFAULT 'running',
+    sport TEXT NOT NULL DEFAULT 'RUNNING',
     vo2_max REAL,
     fitness_age REAL,
     raw_json TEXT NOT NULL,
     synced_at TEXT NOT NULL,
     PRIMARY KEY (calendar_date, sport)
+);
+
+-- Daily heart-rate rollup from wellness/dailyHeartRate (min/max/resting).
+CREATE TABLE IF NOT EXISTS daily_heart_rate (
+    calendar_date TEXT PRIMARY KEY,
+    min_hr REAL,
+    max_hr REAL,
+    resting_hr REAL,
+    last_seven_days_avg_resting_hr REAL,
+    raw_json TEXT NOT NULL,
+    synced_at TEXT NOT NULL
+);
+
+-- Current heart-rate zone floors (Personal API biometric heartRateZones/v2).
+-- Only RUNNING (and optionally DEFAULT) rows are written by sync.
+CREATE TABLE IF NOT EXISTS heart_rate_zones (
+    sport TEXT PRIMARY KEY,
+    training_method TEXT,
+    resting_hr_used REAL,
+    max_hr_used REAL,
+    lactate_threshold_hr_used REAL,
+    zone1_floor REAL,
+    zone2_floor REAL,
+    zone3_floor REAL,
+    zone4_floor REAL,
+    zone5_floor REAL,
+    resting_hr_auto_update_used INTEGER,
+    raw_json TEXT NOT NULL,
+    synced_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS daily_steps (
@@ -534,6 +563,7 @@ def existing_dates(conn: sqlite3.Connection, table: str) -> set[str]:
         "daily_sleep",
         "daily_hrv",
         "daily_vo2_max",
+        "daily_heart_rate",
         "daily_steps",
         "daily_stress",
         "daily_body_battery",
@@ -1009,42 +1039,169 @@ def upsert_daily_hrv(conn: sqlite3.Connection, payload: dict[str, Any]) -> None:
     )
 
 
+def normalize_vo2_max_items(payload: Any) -> list[dict[str, Any]]:
+    """Flatten maxmet daily payloads into one dict per sport/day.
+
+    Garmin returns either flat day objects or nested `{generic, cycling}` wrappers
+    where the metrics live under the non-null sport block.
+    """
+    if payload is None:
+        return []
+    raw_items: list[Any]
+    if isinstance(payload, list):
+        raw_items = payload
+    elif isinstance(payload, dict):
+        # MCP / some gateways wrap the list; Personal API usually returns a bare list.
+        nested_list = payload.get("results") or payload.get("maxMetData") or payload.get("data")
+        raw_items = nested_list if isinstance(nested_list, list) else [payload]
+    else:
+        return []
+
+    flattened: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        # Nested maxmet shape: extract each non-null sport block.
+        nested_blocks = [
+            block
+            for key in ("generic", "cycling", "running", "swimming")
+            if isinstance((block := item.get(key)), dict)
+        ]
+        if nested_blocks:
+            flattened.extend(nested_blocks)
+            continue
+        flattened.append(item)
+    return flattened
+
+
 def upsert_daily_vo2_max(conn: sqlite3.Connection, item: dict[str, Any]) -> None:
-    """Upsert one VO2 max daily metric row."""
+    """Upsert one VO2 max daily metric row (RUNNING-focused)."""
+    # Accept either a flat sport block or a still-nested maxmet wrapper.
+    candidates = normalize_vo2_max_items(item) if (
+        "generic" in item or "cycling" in item
+    ) else [item]
+    for row in candidates:
+        calendar_date = row.get("calendarDate") or _extract_calendar_date(row)
+        if not calendar_date:
+            continue
+        # Prefer API sport casing (RUNNING); keep a stable default for older shapes.
+        sport = str(row.get("sport") or row.get("activityType") or "RUNNING").upper()
+        vo2 = (
+            _nested(row, "vo2Max", "value")
+            or row.get("vo2MaxPreciseValue")
+            or row.get("vo2MaxValue")
+            or row.get("vo2Max")
+        )
+        fitness_age = (
+            _nested(row, "vo2Max", "fitnessAge")
+            or row.get("fitnessAge")
+        )
+        conn.execute(
+            """
+            INSERT INTO daily_vo2_max (
+                calendar_date, sport, vo2_max, fitness_age, raw_json, synced_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(calendar_date, sport) DO UPDATE SET
+                vo2_max = excluded.vo2_max,
+                fitness_age = excluded.fitness_age,
+                raw_json = excluded.raw_json,
+                synced_at = excluded.synced_at
+            """,
+            (
+                calendar_date,
+                sport,
+                _as_float(vo2),
+                _as_float(fitness_age),
+                json.dumps(row, ensure_ascii=False),
+                _utcnow(),
+            ),
+        )
+
+
+def upsert_daily_heart_rate(conn: sqlite3.Connection, item: dict[str, Any]) -> None:
+    """Upsert one dailyHeartRate payload (min / max / resting)."""
     calendar_date = item.get("calendarDate") or _extract_calendar_date(item)
     if not calendar_date:
         return
-    sport = str(item.get("sport") or item.get("activityType") or "running")
-    vo2 = (
-        _nested(item, "vo2Max", "value")
-        or item.get("vo2MaxValue")
-        or item.get("vo2Max")
-        or _nested(item, "generic", "vo2MaxValue")
-    )
-    fitness_age = (
-        _nested(item, "vo2Max", "fitnessAge")
-        or item.get("fitnessAge")
-    )
     conn.execute(
         """
-        INSERT INTO daily_vo2_max (
-            calendar_date, sport, vo2_max, fitness_age, raw_json, synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(calendar_date, sport) DO UPDATE SET
-            vo2_max = excluded.vo2_max,
-            fitness_age = excluded.fitness_age,
+        INSERT INTO daily_heart_rate (
+            calendar_date, min_hr, max_hr, resting_hr,
+            last_seven_days_avg_resting_hr, raw_json, synced_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(calendar_date) DO UPDATE SET
+            min_hr = excluded.min_hr,
+            max_hr = excluded.max_hr,
+            resting_hr = excluded.resting_hr,
+            last_seven_days_avg_resting_hr = excluded.last_seven_days_avg_resting_hr,
             raw_json = excluded.raw_json,
             synced_at = excluded.synced_at
         """,
         (
             calendar_date,
-            sport,
-            _as_float(vo2),
-            _as_float(fitness_age),
+            _as_float(item.get("minHeartRate")),
+            _as_float(item.get("maxHeartRate")),
+            _as_float(item.get("restingHeartRate")),
+            _as_float(item.get("lastSevenDaysAvgRestingHeartRate")),
             json.dumps(item, ensure_ascii=False),
             _utcnow(),
         ),
     )
+
+
+def upsert_heart_rate_zones(
+    conn: sqlite3.Connection,
+    item: dict[str, Any],
+    *,
+    sports: set[str] | None = None,
+) -> bool:
+    """Upsert one heart-rate zone profile when its sport is allowed.
+
+    Returns True when a row was written. Default filter keeps RUNNING only.
+    """
+    allowed = {s.upper() for s in sports} if sports is not None else {"RUNNING"}
+    sport = str(item.get("sport") or "").upper()
+    if not sport or sport not in allowed:
+        return False
+    conn.execute(
+        """
+        INSERT INTO heart_rate_zones (
+            sport, training_method, resting_hr_used, max_hr_used,
+            lactate_threshold_hr_used,
+            zone1_floor, zone2_floor, zone3_floor, zone4_floor, zone5_floor,
+            resting_hr_auto_update_used, raw_json, synced_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(sport) DO UPDATE SET
+            training_method = excluded.training_method,
+            resting_hr_used = excluded.resting_hr_used,
+            max_hr_used = excluded.max_hr_used,
+            lactate_threshold_hr_used = excluded.lactate_threshold_hr_used,
+            zone1_floor = excluded.zone1_floor,
+            zone2_floor = excluded.zone2_floor,
+            zone3_floor = excluded.zone3_floor,
+            zone4_floor = excluded.zone4_floor,
+            zone5_floor = excluded.zone5_floor,
+            resting_hr_auto_update_used = excluded.resting_hr_auto_update_used,
+            raw_json = excluded.raw_json,
+            synced_at = excluded.synced_at
+        """,
+        (
+            sport,
+            item.get("trainingMethod"),
+            _as_float(item.get("restingHeartRateUsed")),
+            _as_float(item.get("maxHeartRateUsed")),
+            _as_float(item.get("lactateThresholdHeartRateUsed")),
+            _as_float(item.get("zone1Floor")),
+            _as_float(item.get("zone2Floor")),
+            _as_float(item.get("zone3Floor")),
+            _as_float(item.get("zone4Floor")),
+            _as_float(item.get("zone5Floor")),
+            1 if item.get("restingHrAutoUpdateUsed") else 0,
+            json.dumps(item, ensure_ascii=False),
+            _utcnow(),
+        ),
+    )
+    return True
 
 
 def upsert_daily_steps(conn: sqlite3.Connection, item: dict[str, Any]) -> None:

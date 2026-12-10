@@ -82,23 +82,6 @@ CREATE INDEX IF NOT EXISTS idx_activities_calendar_date ON activities(calendar_d
 CREATE INDEX IF NOT EXISTS idx_activities_type_key ON activities(activity_type_key);
 CREATE INDEX IF NOT EXISTS idx_activities_start_local ON activities(start_time_local);
 
--- DEPRECATED: older syncs stored Personal API splitSummaries (type aggregates) here.
--- Prefer activity_fit_laps for executed splits. Kept for backward compatibility.
-CREATE TABLE IF NOT EXISTS activity_splits (
-    activity_id INTEGER NOT NULL,
-    split_index INTEGER NOT NULL,
-    distance_m REAL,
-    duration_s REAL,
-    elevation_gain_m REAL,
-    average_speed_mps REAL,
-    average_hr REAL,
-    max_hr REAL,
-    average_cadence REAL,
-    raw_json TEXT NOT NULL,
-    PRIMARY KEY (activity_id, split_index),
-    FOREIGN KEY (activity_id) REFERENCES activities(activity_id) ON DELETE CASCADE
-);
-
 -- Executed laps parsed from the downloaded FIT file (real splits for pace charts).
 CREATE TABLE IF NOT EXISTS activity_fit_laps (
     activity_id INTEGER NOT NULL,
@@ -318,6 +301,13 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE activities ADD COLUMN fit_analyzed_at TEXT")
     # Absolute paths → filename only (full path = config root + filename).
     _migrate_fit_paths_to_filenames(conn)
+    # Drop legacy Personal API splitSummaries aggregates; FIT laps replaced them.
+    _drop_legacy_activity_splits(conn)
+
+
+def _drop_legacy_activity_splits(conn: sqlite3.Connection) -> None:
+    """Remove deprecated activity_splits if an older database still has it."""
+    conn.execute("DROP TABLE IF EXISTS activity_splits")
 
 
 def _stored_filename(path_or_name: str) -> str:

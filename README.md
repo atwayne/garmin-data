@@ -56,7 +56,6 @@ HTTP `429` responses wait **3 seconds** and retry (up to 20 times) before failin
 | `activities` | Run/ride summaries with pace, HR, cadence, TE, VO2, power; `fit_path` / `fit_thumbnail_path` / `fit_analyzed_at` |
 | `activity_fit_laps` | Executed laps parsed from FIT (use for pace charts) |
 | `activity_workouts` / `activity_workout_steps` | Structured workout plan for plan-vs-execution |
-| `activity_splits` | Deprecated: old `splitSummaries` aggregates |
 | `daily_summaries` | Steps, calories, intensity, resting HR |
 | `daily_sleep` / `daily_hrv` / `daily_body_battery` | Recovery context |
 | `daily_heart_rate` | Min / max / resting HR from `dailyHeartRate` |

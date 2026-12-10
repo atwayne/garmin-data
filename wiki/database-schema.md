@@ -4,6 +4,18 @@ This wiki tracks SQLite schema changes in `garmin-data` so `../garmin-report` ca
 
 Default DB path comes from `GARMIN_DB_PATH`. FIT files default to `~/OneDrive/marathon/garmin-data/fits/` (`GARMIN_FITS_DIR`). Course-shape thumbnails default to `~/OneDrive/marathon/garmin-data/fit_thumbnails/` (`GARMIN_FIT_THUMBNAILS_DIR`). Columns `fit_path` / `fit_thumbnail_path` store **filenames only**; join with those roots for the full path.
 
+## 2026-12-10 — Drop deprecated `activity_splits`
+
+### Why
+
+`activity_splits` only held Personal API `splitSummaries` type aggregates. Executed splits live in `activity_fit_laps`; the prescribed plan lives in `activity_workout_steps`. Keeping the empty/legacy table around confused consumers.
+
+### Migration
+
+`init_db` no longer creates `activity_splits`. Existing databases drop it on open via `DROP TABLE IF EXISTS activity_splits`. No data rewrite is needed — prefer FIT laps for pace charts.
+
+---
+
 ## 2026-12-09 — Daily heart rate, RUNNING HR zones, VO₂ max fix
 
 ### Why
@@ -204,13 +216,13 @@ Primary key: `(activity_id, workout_index, step_index)`.
 
 Repeat steps: a step with `duration_type = REPEAT_UNTIL_STEPS_CMPLT` and `target_value = N` means the preceding interval/recovery pair repeats `N` times (Garmin’s nested-repeat encoding in this API is flattened; inspect `raw_json` / sibling step indices).
 
-### Deprecated: `activity_splits`
+### Removed: `activity_splits`
 
-Older syncs wrote Personal API `splitSummaries` (type aggregates with `noOfSplits`) into `activity_splits`. New syncs **no longer write** this table.
+Older syncs wrote Personal API `splitSummaries` (type aggregates with `noOfSplits`) into `activity_splits`. That table is **removed**:
 
 - Prefer `activity_fit_laps` for executed splits / pace charts.
 - Prefer `activity_workout_steps` for the prescribed plan.
-- `activity_splits` may still exist with stale aggregate rows until a DB refresh.
+- Opening an existing DB runs `DROP TABLE IF EXISTS activity_splits` during schema migration.
 
 ### Suggested garmin-report queries
 
